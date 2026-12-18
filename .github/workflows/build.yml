@@ -3,7 +3,8 @@
 #
 # - Contains ZERO private code and ZERO OpenSSL source files.
 # - Downloads official upstream openssl-<version>.tar.gz and verifies SHA-256.
-# - Builds relocatable shared libraries for Windows, macOS (arm64/x64), Linux (x64/arm64).
+# - Builds relocatable libraries for Windows (x64/arm64, shared/static),
+#   macOS (arm64/x64), and Linux (x64/arm64).
 # - Publishes archives + SHA256SUMS.txt to a public GitHub Release using built-in `gh`.
 # =============================================================================
 name: Build Official OpenSSL Prebuilt
@@ -33,10 +34,22 @@ jobs:
             os: windows-2022
             target: VC-WIN64A
             link_mode: shared
+            vcvars_arch: amd64
           - triplet: win-x64-msvc-static
             os: windows-2022
             target: VC-WIN64A
             link_mode: no-shared
+            vcvars_arch: amd64
+          - triplet: win-arm64-msvc
+            os: windows-2022
+            target: VC-WIN64-ARM
+            link_mode: shared
+            vcvars_arch: amd64_arm64
+          - triplet: win-arm64-msvc-static
+            os: windows-2022
+            target: VC-WIN64-ARM
+            link_mode: no-shared
+            vcvars_arch: amd64_arm64
           - triplet: macos-arm64
             os: macos-latest
             target: darwin64-arm64-cc
@@ -62,22 +75,24 @@ jobs:
           echo "${{ inputs.tarball_sha256 }}  openssl-${VER}.tar.gz" | sha256sum -c -
           tar -xzf "openssl-${VER}.tar.gz"
 
-      - name: Build OpenSSL (Windows MSVC x64)
+      - name: Build OpenSSL (Windows MSVC)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
+          $target = "${{ matrix.target }}"
+          $vcvarsArch = "${{ matrix.vcvars_arch }}"
           $src = (Resolve-Path "openssl-$ver").Path
           $bld = Join-Path (Get-Location) "build"
           $out = Join-Path (Get-Location) "install"
           New-Item -ItemType Directory -Force $bld, $out | Out-Null
 
-          # Ensure Strawberry Perl (never MSYS2 Git perl), NASM, and jom are available
+          # Ensure Strawberry Perl (never MSYS2 Git perl), NASM (for x64), and jom are available
           if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
               choco install -y --no-progress strawberryperl
           }
-          if (-not (Get-Command nasm -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+          if ($target -eq "VC-WIN64A" -and -not (Get-Command nasm -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
               choco install -y --no-progress nasm
           }
           if (-not (Get-Command jom -ErrorAction SilentlyContinue)) {
@@ -85,12 +100,16 @@ jobs:
           }
 
           $perlExe = "C:\Strawberry\perl\bin\perl.exe"
-          $nasmDir = if (Test-Path "C:\Program Files\NASM\nasm.exe") {
-              "C:\Program Files\NASM"
-          } elseif (Test-Path "C:\ProgramData\chocolatey\bin\nasm.exe") {
-              "C:\ProgramData\chocolatey\bin"
-          } else {
-              Split-Path -Parent (Get-Command nasm).Source
+          $pathPrefix = "C:\Strawberry\perl\bin"
+          if ($target -eq "VC-WIN64A") {
+              $nasmDir = if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+                  "C:\Program Files\NASM"
+              } elseif (Test-Path "C:\ProgramData\chocolatey\bin\nasm.exe") {
+                  "C:\ProgramData\chocolatey\bin"
+              } else {
+                  Split-Path -Parent (Get-Command nasm).Source
+              }
+              $pathPrefix = "$pathPrefix;$nasmDir"
           }
           $jomExe = if (Test-Path "C:\ProgramData\chocolatey\bin\jom.exe") {
               "C:\ProgramData\chocolatey\bin\jom.exe"
@@ -99,20 +118,37 @@ jobs:
           }
 
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath  = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $vcvars  = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-          $jobs    = [Math]::Max(2, [Environment]::ProcessorCount)
+          $vsReq = if ($target -eq "VC-WIN64-ARM") {
+              "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+          } else {
+              "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+          }
+          $vsPath    = & $vswhere -latest -products * -requires $vsReq -property installationPath
+          if (-not $vsPath) { throw "Visual Studio with component '$vsReq' not found." }
+          $vcvarsall = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          $jobs      = [Math]::Max(2, [Environment]::ProcessorCount)
+
+          $expectedMachine = if ($target -eq "VC-WIN64-ARM") { "ARM64" } else { "x64" }
 
           $cmd = @"
           @echo off
           setlocal
-          call "$vcvars" || exit /b 1
-          set "PATH=C:\Strawberry\perl\bin;$nasmDir;%PATH%"
+          call "$vcvarsall" $vcvarsArch || exit /b 1
+          set "PATH=$pathPrefix;%PATH%"
           set "CL=/FS"
           cd /d "$bld" || exit /b 1
-          "$perlExe" "$src\Configure" ${{ matrix.target }} ${{ matrix.link_mode }} no-tests no-docs no-apps "--prefix=$out" "--openssldir=$out\ssl" || exit /b 1
+          "$perlExe" "$src\Configure" $target ${{ matrix.link_mode }} no-tests no-docs no-apps "--prefix=$out" "--openssldir=$out\ssl" || exit /b 1
           "$jomExe" -j $jobs build_libs || exit /b 1
           nmake /NOLOGO install_sw || exit /b 1
+          if "${{ matrix.link_mode }}"=="no-shared" (
+            dumpbin /HEADERS "$out\lib\libcrypto.lib" | findstr /I /C:"machine ($expectedMachine)" >nul || exit /b 1
+          ) else (
+            if not exist "$out\bin\libcrypto-3*.dll" exit /b 1
+            for %%F in ("$out\bin\libcrypto-3*.dll") do (
+              echo Built DLL: %%~nxF
+              dumpbin /HEADERS "%%~fF" | findstr /I /C:"machine ($expectedMachine)" >nul || exit /b 1
+            )
+          )
           "@
           Set-Content -Path build.cmd -Value $cmd -Encoding ASCII
           & cmd.exe /c build.cmd
@@ -123,6 +159,8 @@ jobs:
               if (-not $_) { throw "Version mismatch in installed opensslv.h" }
           }
           if ("${{ matrix.link_mode }}" -eq "no-shared") {
+              $libSize = (Get-Item "$out\lib\libcrypto.lib").Length
+              if ($libSize -lt 5MB) { throw "Static libcrypto.lib unexpectedly small ($libSize bytes)" }
               tar.exe -czf "openssl-$ver-${{ matrix.triplet }}.tar.gz" -C "$out" include lib
           } else {
               tar.exe -czf "openssl-$ver-${{ matrix.triplet }}.tar.gz" -C "$out" include lib bin
