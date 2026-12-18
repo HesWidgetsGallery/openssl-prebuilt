@@ -1,0 +1,200 @@
+# =============================================================================
+# Official OpenSSL 3.5 LTS Cleanroom Prebuilt Workflow (Route 2)
+#
+# - Contains ZERO private code and ZERO OpenSSL source files.
+# - Downloads official upstream openssl-<version>.tar.gz and verifies SHA-256.
+# - Builds relocatable shared libraries for Windows, macOS (arm64/x64), Linux (x64/arm64).
+# - Publishes archives + SHA256SUMS.txt to a public GitHub Release using built-in `gh`.
+# =============================================================================
+name: Build Official OpenSSL Prebuilt
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact official OpenSSL 3.5 LTS version (e.g. 3.5.10)"
+        required: true
+        default: "3.5.10"
+      tarball_sha256:
+        description: "Official SHA-256 of openssl-<version>.tar.gz"
+        required: true
+        default: "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triplet: win-x64-msvc
+            os: windows-2022
+            target: VC-WIN64A
+          - triplet: macos-arm64
+            os: macos-14
+            target: darwin64-arm64-cc
+          - triplet: macos-x64
+            os: macos-14
+            target: darwin64-x86_64-cc
+          - triplet: linux-x64
+            os: ubuntu-24.04
+            target: linux-x86_64
+          - triplet: linux-arm64
+            os: ubuntu-24.04-arm
+            target: linux-aarch64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Download & verify official OpenSSL tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ inputs.version }}"
+          URL="https://github.com/openssl/openssl/releases/download/openssl-${VER}/openssl-${VER}.tar.gz"
+          curl -fsSL "$URL" -o "openssl-${VER}.tar.gz"
+          echo "${{ inputs.tarball_sha256 }}  openssl-${VER}.tar.gz" | sha256sum -c -
+          tar -xzf "openssl-${VER}.tar.gz"
+
+      - name: Build OpenSSL (Windows MSVC x64)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ inputs.version }}"
+          $src = (Resolve-Path "openssl-$ver").Path
+          $bld = Join-Path (Get-Location) "build"
+          $out = Join-Path (Get-Location) "install"
+          New-Item -ItemType Directory -Force $bld, $out | Out-Null
+
+          # Ensure Strawberry Perl (never MSYS2 Git perl), NASM, and jom are available
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
+              choco install -y --no-progress strawberryperl
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install -y --no-progress nasm
+          }
+          if (-not (Get-Command jom -ErrorAction SilentlyContinue)) {
+              choco install -y --no-progress jom
+          }
+
+          $perlExe = "C:\Strawberry\perl\bin\perl.exe"
+          $nasmDir = if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+              "C:\Program Files\NASM"
+          } elseif (Test-Path "C:\ProgramData\chocolatey\bin\nasm.exe") {
+              "C:\ProgramData\chocolatey\bin"
+          } else {
+              Split-Path -Parent (Get-Command nasm).Source
+          }
+          $jomExe = if (Test-Path "C:\ProgramData\chocolatey\bin\jom.exe") {
+              "C:\ProgramData\chocolatey\bin\jom.exe"
+          } else {
+              (Get-Command jom).Source
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath  = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars  = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $jobs    = [Math]::Max(2, [Environment]::ProcessorCount)
+
+          $cmd = @"
+          @echo off
+          setlocal
+          call "$vcvars" || exit /b 1
+          set "PATH=C:\Strawberry\perl\bin;$nasmDir;%PATH%"
+          set "CL=/FS"
+          cd /d "$bld" || exit /b 1
+          "$perlExe" "$src\Configure" ${{ matrix.target }} shared no-tests no-docs no-apps "--prefix=$out" "--openssldir=$out\ssl" || exit /b 1
+          "$jomExe" -j $jobs build_libs || exit /b 1
+          nmake /NOLOGO install_sw || exit /b 1
+          "@
+          Set-Content -Path build.cmd -Value $cmd -Encoding ASCII
+          & cmd.exe /c build.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify version header & package relocatable archive
+          Select-String -Path "$out\include\openssl\opensslv.h" -Pattern "OPENSSL_VERSION_STR\s+`"$ver`"" -Quiet | ForEach-Object {
+              if (-not $_) { throw "Version mismatch in installed opensslv.h" }
+          }
+          tar.exe -czf "openssl-$ver-${{ matrix.triplet }}.tar.gz" -C "$out" include lib bin
+
+      - name: Build OpenSSL (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ inputs.version }}"
+          SRC="$(pwd)/openssl-${VER}"
+          OUT="$(pwd)/install"
+          mkdir -p build "$OUT"
+          cd build
+          perl "${SRC}/Configure" "${{ matrix.target }}" shared no-tests no-docs no-apps \
+            --prefix="$OUT" --openssldir="$OUT/ssl" --libdir=lib
+          JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          make -j"$JOBS" build_libs
+          make install_sw
+          cd ..
+
+          grep -q "OPENSSL_VERSION_STR \"${VER}\"" "$OUT/include/openssl/opensslv.h"
+
+          # Make macOS dylibs relocatable (@rpath) instead of baking runner paths
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            chmod u+w "$OUT/lib/libcrypto.3.dylib" "$OUT/lib/libssl.3.dylib"
+            install_name_tool -id "@rpath/libcrypto.3.dylib" "$OUT/lib/libcrypto.3.dylib"
+            install_name_tool -id "@rpath/libssl.3.dylib" \
+              -change "$OUT/lib/libcrypto.3.dylib" "@loader_path/libcrypto.3.dylib" \
+              "$OUT/lib/libssl.3.dylib"
+            codesign --force --sign - "$OUT/lib/libcrypto.3.dylib" "$OUT/lib/libssl.3.dylib"
+            file "$OUT/lib/libcrypto.3.dylib"
+            otool -L "$OUT/lib/libcrypto.3.dylib"
+          fi
+
+          tar -czf "openssl-${VER}-${{ matrix.triplet }}.tar.gz" -C "$OUT" include lib
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openssl-${{ inputs.version }}-${{ matrix.triplet }}
+          path: openssl-${{ inputs.version }}-${{ matrix.triplet }}.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum openssl-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish public GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="openssl-${{ inputs.version }}"
+          NOTES=$(cat <<EOF
+          Automated cleanroom build from official upstream \`openssl-${{ inputs.version }}.tar.gz\`.
+          Verified upstream source SHA-256: \`${{ inputs.tarball_sha256 }}\`.
+
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          )
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/openssl-*.tar.gz dist/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" --notes "$NOTES" --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist/openssl-*.tar.gz dist/SHA256SUMS.txt \
+              --title "Official OpenSSL ${{ inputs.version }} LTS Prebuilt" \
+              --notes "$NOTES" \
+              --repo "${{ github.repository }}"
+          fi
