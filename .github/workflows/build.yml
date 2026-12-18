@@ -32,6 +32,11 @@ jobs:
           - triplet: win-x64-msvc
             os: windows-2022
             target: VC-WIN64A
+            link_mode: shared
+          - triplet: win-x64-msvc-static
+            os: windows-2022
+            target: VC-WIN64A
+            link_mode: no-shared
           - triplet: macos-arm64
             os: macos-latest
             target: darwin64-arm64-cc
@@ -105,7 +110,7 @@ jobs:
           set "PATH=C:\Strawberry\perl\bin;$nasmDir;%PATH%"
           set "CL=/FS"
           cd /d "$bld" || exit /b 1
-          "$perlExe" "$src\Configure" ${{ matrix.target }} shared no-tests no-docs no-apps "--prefix=$out" "--openssldir=$out\ssl" || exit /b 1
+          "$perlExe" "$src\Configure" ${{ matrix.target }} ${{ matrix.link_mode }} no-tests no-docs no-apps "--prefix=$out" "--openssldir=$out\ssl" || exit /b 1
           "$jomExe" -j $jobs build_libs || exit /b 1
           nmake /NOLOGO install_sw || exit /b 1
           "@
@@ -117,7 +122,11 @@ jobs:
           Select-String -Path "$out\include\openssl\opensslv.h" -Pattern "OPENSSL_VERSION_STR\s+`"$ver`"" -Quiet | ForEach-Object {
               if (-not $_) { throw "Version mismatch in installed opensslv.h" }
           }
-          tar.exe -czf "openssl-$ver-${{ matrix.triplet }}.tar.gz" -C "$out" include lib bin
+          if ("${{ matrix.link_mode }}" -eq "no-shared") {
+              tar.exe -czf "openssl-$ver-${{ matrix.triplet }}.tar.gz" -C "$out" include lib
+          } else {
+              tar.exe -czf "openssl-$ver-${{ matrix.triplet }}.tar.gz" -C "$out" include lib bin
+          }
 
       - name: Build OpenSSL (macOS / Linux)
         if: runner.os != 'Windows'
